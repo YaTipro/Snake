@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>网页版贪吃蛇 - 终极音效版</title>
+    <style>
+        body {
+            font-family: 'Microsoft YaHei', sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+            background-color: #f0f2f5;
+        }
+        #game-container { text-align: center; }
+        #top-bar {
+            display: flex;
+            justify-content: space-between;
+            width: 600px;
+            margin-bottom: 15px;
+            font-size: 20px;
+            font-weight: bold;
+        }
+        #score-board { color: #2c3e50; }
+        #bgm-status { color: #3498db; }
+        canvas {
+            background-color: #e0e0e0;
+            border: 4px solid #555;
+            box-shadow: 0 4px 8px rgba(0,0,0,0.2);
+        }
+        #instructions {
+            margin-top: 15px;
+            color: #666;
+            font-size: 14px;
+        }
+        .highlight { color: #e74c3c; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <div id="game-container">
+        <div id="top-bar">
+            <div id="score-board">当前分数：0</div>
+            <div id="bgm-status">BGM：开启 (按M键关闭)</div>
+        </div>
+        <canvas id="gameCanvas" width="600" height="600"></canvas>
+        <div id="instructions">
+            操作：<span class="highlight">方向键</span>控制 | <span class="highlight">空格</span>重开 | <span class="highlight">M键</span>开关BGM
+        </div>
+        <!-- 模式选择UI：放置在画面角落，适当缩小 -->
+        <div id="mode-controls" style="position: absolute; right: 12px; bottom: 12px; display: flex; gap: 6px;">
+            <button id="btn-cheat" style="font-size: 11px; padding: 4px 8px;">开挂模式</button>
+        </div>
+    </div>
+
+    <script>
+        // ====================== 游戏配置 ======================
+        const CANVAS_WIDTH = 600, CANVAS_HEIGHT = 600;
+        const GRID_SIZE = 20, TILE_COUNT = CANVAS_WIDTH / GRID_SIZE;
+        let currentGameSpeed = 100;
+
+        const COLORS = {
+            BACKGROUND: '#e0e0e0', // 灰色 (RGB 224, 224, 224)
+            SNAKE_BODY: '#2ecc71',
+            SNAKE_BORDER: '#27ae60',
+            FOOD_NORMAL: '#e74c3c', // 红色
+            FOOD_BLUE: '#3498db',   // 蓝色
+            FOOD_GOLD: '#f1c40f'    // 金色
+        };
+
+        // ====================== 音频配置（终极稳定版） ======================
+        let bgm, eatSound, gameOverSound, restartSound, startBGM;
+        let isBgmEnabled = true;
+        const bgmStatusElement = document.getElementById('bgm-status');
+
+        function initAudio() {
+            // 使用本地音频文件
+            bgm = new Audio("BGM.mp3");
+            startBGM = new Audio("Start_BGM.mp3"); // 请确保将 .ncm 转换为 .mp3
+            
+            // 加载本地音效
+            eatSound = new Audio("Eat.mp3");
+            gameOverSound = new Audio("Lose.mp3");
+            restartSound = new Audio(); // 暂无重开音效文件
+            
+            bgm.volume = 1.0;
+            // 开始界面BGM音量略小于游戏中BGM
+            startBGM.volume = 0.85;
+            eatSound.volume = 0.7;
+            gameOverSound.volume = 0.8;
+            restartSound.volume = 0.6;
+            bgm.loop = true;
+            startBGM.loop = true;
+
+            // 音频速率与音调控制：设置为随速率自然提升音调，且避免破音/卡顿
+            // 不同浏览器兼容属性（部分浏览器可能忽略该设置）
+            if (bgm) {
+                bgm.preservesPitch = false;
+                bgm.mozPreservesPitch = false;
+                bgm.webkitPreservesPitch = false;
+            }
+            if (startBGM) {
+                startBGM.preservesPitch = false;
+                startBGM.mozPreservesPitch = false;
+                startBGM.webkitPreservesPitch = false;
+            }
+        }
+
+        function playBGM() {
+            if (isBgmEnabled && bgm) {
+                bgm.play().catch(() => {});
+            }
+        }
+
+        function toggleBGM() {
+            isBgmEnabled = !isBgmEnabled;
+            if (isBgmEnabled) {
+                // 根据当前游戏状态播放对应的BGM
+                if (isGameStarted && !isGameOver) {
+                    playBGM();
+                } else {
+                    if (startBGM) startBGM.play().catch(()=>{});
+                }
+                bgmStatusElement.textContent = "BGM：开启 (按M键关闭)";
+            } else {
+                if (bgm) bgm.pause();
+                if (startBGM) startBGM.pause();
+                bgmStatusElement.textContent = "BGM：关闭 (按M键开启)";
+            }
+        }
+
+        // ====================== 游戏核心 ======================
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const scoreElement = document.getElementById('score-board');
+
+        let snake = [], food = {x:0, y:0, type:'normal'}, dx=0, dy=0, nextDx=0, nextDy=0;
+        let score = 0, gameInterval = null, isGameOver = false, isGameStarted = false;
+        let toastMsg = "", toastTimer = 0; // 提示消息相关
+        let danmakuList = []; // 弹幕列表
+        let lastSpecialFoodScore = 0; // 上一次生成特殊食物的分数阈值
+        // 通关相关
+        let fruitsEaten = 0; // 已吃到的果实数量
+        const WIN_FRUITS = 50; // 旧机制保留（不再使用分数判定时）
+        let isGameWon = false; // 是否通关
+        let finalFruitMovesRemaining = 0; // 最后果实移动次数
+        let finalFruitMoveTimer = null; // 最后果实移动定时器
+        // 模式相关：普通模式 / 开挂模式
+        let isCheatMode = false;
+        // 模式配置（阈值、BGM速率、蛇速、通关分数、最后果实移动次数、边缘概率）
+        const MODE_CONFIG = {
+            normal: {
+                thresholds: [100, 180, 300],           // 激励分数（轻微高涨）
+                speeds: [75, 65, 55],                  // 阶段蛇速（更快，提高难度）
+                rates: [1.1, 1.2, 1.3],                // BGM加速倍率
+                winScore: 400,                         // 通关分数要求提高到400
+                finalMoves: 5,                          // 最终果实位置变化次数增加为5次
+                edgeBias: 0.35                         // 靠近角落概率提高（更难）
+            },
+            cheat: {
+                thresholds: [60, 120, 180],            // 降低激励分数
+                speeds: [95, 85, 80],                  // 阶段蛇速更慢
+                rates: [1.05, 1.1, 1.15],              // BGM加速更缓
+                winScore: 200,                         // 通关分数降低
+                finalMoves: 3,                          // 最终果实移动次数更少
+                edgeBias: 0                            // 禁止边缘果实
+            }
+        };
+        let currentMode = MODE_CONFIG.normal;
+        let finalFruitSpawned = false; // 是否已生成最终果实
+
+        function initGame() {
+            if (!bgm) initAudio();
+            const startX = Math.floor(TILE_COUNT/2), startY = Math.floor(TILE_COUNT/2);
+            snake = [{x:startX, y:startY}, {x:startX-1, y:startY}, {x:startX-2, y:startY}];
+            dx = 1; dy = 0; nextDx = 1; nextDy = 0;
+            score = 0; lastSpecialFoodScore = 0;
+            isGameOver = false; isGameStarted = true; isGameWon = false;
+            currentGameSpeed = 100;
+            toastMsg = "";
+            danmakuList = []; // 清空弹幕
+            fruitsEaten = 0;
+            finalFruitSpawned = false;
+            // 清理最后果实的移动定时器
+            if (finalFruitMoveTimer) { clearInterval(finalFruitMoveTimer); finalFruitMoveTimer = null; }
+            
+            updateScoreDisplay();
+            spawnFood();
+            restartSound.play().catch(() => {});
+            
+            // 切换BGM：停止开始界面BGM，播放游戏BGM
+            if (startBGM) { startBGM.pause(); startBGM.currentTime = 0; }
+            if (bgm) {
+                bgm.currentTime = 0;
+                bgm.playbackRate = 1.0; // 重置速率
+            }
+            playBGM();
+            
+            if (gameInterval) clearInterval(gameInterval);
+            gameInterval = setInterval(gameLoop, currentGameSpeed);
+        }
+
+        function showToast(msg, duration=1500) { // 默认时长缩短为1.5秒
+            toastMsg = msg;
+            if (toastTimer) clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => { toastMsg = ""; }, duration);
+        }
+
+        // 发送弹幕
+        function sendDanmaku(text) {
+            // 单次只显示1条，不重叠
+            if (danmakuList.length > 0) return;
+            danmakuList.push({
+                text: text,
+                x: CANVAS_WIDTH,
+                y: 100 + Math.random() * 200, // 随机高度
+                // 速度提升 1/3：在原基础上整体提高 33%
+                speed: (3 + Math.random() * 1.5) * 1.33,
+                // 文字颜色改为 RGB(104,104,104)
+                color: 'rgb(104,104,104)',
+                font: 'bold 28px Microsoft YaHei'
+            });
+        }
+
+        function gameLoop() {
+            if (isGameOver || isGameWon) return;
+            updateSnake();
+            updateDanmaku(); // 更新弹幕位置
+            checkCollision();
+            draw();
+        }
+
+        function updateDanmaku() {
+            for (let i = danmakuList.length - 1; i >= 0; i--) {
+                danmakuList[i].x -= danmakuList[i].speed;
+                // 移出屏幕则移除
+                if (danmakuList[i].x < -500) {
+                    danmakuList.splice(i, 1);
+                }
+            }
+        }
+
+        function updateSnake() {
+            // 在移动前判断：如果下一步将吃到最终果实，且仍有移动次数，则让最终果实先挪一次位置
+            const nextHX = snake[0].x + nextDx;
+            const nextHY = snake[0].y + nextDy;
+            if (food.type === 'final' && finalFruitMovesRemaining > 0 && nextHX === food.x && nextHY === food.y) {
+                moveFinalFruitOnce();
+            }
+            dx = nextDx; dy = nextDy;
+            const head = {x: snake[0].x + dx, y: snake[0].y + dy};
+            snake.unshift(head);
+            if (head.x === food.x && head.y === food.y) {
+                fruitsEaten += 1; // 统计已吃果实数量
+                // 得分规则
+                let points = 5; // 基础分
+                if (food.type === 'blue') {
+                    points = 10;
+                    showToast("双倍得分！+10分！");
+                }
+                score += points;
+                updateScoreDisplay();
+                eatSound.play().catch(() => {});
+                
+                // 检查阶段激励
+                checkMilestones();
+                
+                // 新通关判定：达到通关分数后生成最终果实，吃到最终果实通关
+                if (!finalFruitSpawned && score >= currentMode.winScore) {
+                    showToast("最后一个果实！", 1500);
+                    spawnFinalFruit();
+                    finalFruitSpawned = true;
+                } else {
+                    if (food.type === 'final') {
+                        winGame();
+                    } else {
+                        spawnFood();
+                    }
+                }
+            } else {
+                snake.pop();
+            }
+        }
+
+        function checkMilestones() {
+            // 按当前模式的阈值动态调整蛇速与BGM速率
+            const t = currentMode.thresholds;
+            const s = currentMode.speeds;
+            const r = currentMode.rates;
+            // 第1档
+            if (score >= t[0] && currentGameSpeed === 100) {
+                currentGameSpeed = s[0];
+                clearInterval(gameInterval);
+                gameInterval = setInterval(gameLoop, currentGameSpeed);
+                sendDanmaku("速度飙升！继续冲刺！");
+                if (bgm) bgm.playbackRate = r[0];
+            }
+            // 第2档
+            if (score >= t[1] && currentGameSpeed === s[0]) {
+                currentGameSpeed = s[1];
+                clearInterval(gameInterval);
+                gameInterval = setInterval(gameLoop, currentGameSpeed);
+                sendDanmaku("再加一档，冲击高分！");
+                if (bgm && bgm.playbackRate < r[1]) bgm.playbackRate = r[1];
+            }
+            // 第3档（最后一次提升）
+            if (score >= t[2] && currentGameSpeed === s[1]) {
+                currentGameSpeed = s[2];
+                clearInterval(gameInterval);
+                gameInterval = setInterval(gameLoop, currentGameSpeed);
+                sendDanmaku("突破终极分段！稳住节奏！");
+                if (bgm && bgm.playbackRate < r[2]) bgm.playbackRate = r[2];
+            }
+            // 超过第三档后不再变化
+        }
+
+        function checkCollision() {
+            const head = snake[0];
+            if (head.x < 0 || head.x >= TILE_COUNT || head.y < 0 || head.y >= TILE_COUNT) gameOver();
+            for (let i=1; i<snake.length; i++) {
+                if (head.x === snake[i].x && head.y === snake[i].y) gameOver();
+            }
+        }
+
+        function spawnFood() {
+            while (true) {
+                let x, y;
+                // 根据模式设置边缘概率：提高或降低果实出现在边缘位置的概率
+                const useEdge = Math.random() < currentMode.edgeBias;
+                if (useEdge) {
+                    // 边缘位置：靠近四边或角落（x 或 y 接近 0 / TILE_COUNT-1）
+                    const edgeOffset = Math.random() < 0.5 ? 0 : TILE_COUNT - 1;
+                    if (Math.random() < 0.5) {
+                        x = edgeOffset;
+                        y = Math.floor(Math.random() * TILE_COUNT);
+                    } else {
+                        y = edgeOffset;
+                        x = Math.floor(Math.random() * TILE_COUNT);
+                    }
+                } else {
+                    // 中心区域：避免靠近边缘（留出 2 格缓冲）
+                    x = Math.floor(2 + Math.random() * (TILE_COUNT - 4));
+                    y = Math.floor(2 + Math.random() * (TILE_COUNT - 4));
+                }
+                if (!snake.some(part => part.x === x && part.y === y)) {
+                    let type = 'normal';
+                    // 双倍分机制：每累计50分后，生成1个蓝色食物
+                    if (score > 0 && score % 50 === 0 && food.type !== 'blue') {
+                         type = 'blue';
+                    }
+                    food = {x, y, type};
+                    break;
+                }
+            }
+        }
+
+        // 生成最后一个果实（金色，位置首次远离玩家，随后在“即将触碰到时”才挪动几次后静止）
+        function spawnFinalFruit() {
+            // 选择一个“远离玩家蛇头”的位置（使用曼哈顿距离阈值确保远离）
+            const minDist = Math.floor(TILE_COUNT * 0.4); // 约 12 格，远一些
+            let fx, fy;
+            let tries = 0;
+            do {
+                fx = Math.floor(Math.random() * TILE_COUNT);
+                fy = Math.floor(Math.random() * TILE_COUNT);
+                tries++;
+            } while (tries < 200 && (!isFarFromSnake(fx, fy, minDist) || snake.some(part => part.x === fx && part.y === fy)));
+            food = { x: fx, y: fy, type: 'final' };
+            // 设置挪动次数（仅在“将被吃到”时触发挪动）
+            finalFruitMovesRemaining = currentMode.finalMoves;
+        }
+
+        // 辅助：判断位置是否远离蛇头（曼哈顿距离）
+        function isFarFromSnake(x, y, minDist) {
+            const head = snake[0];
+            const dist = Math.abs(head.x - x) + Math.abs(head.y - y);
+            return dist >= minDist;
+        }
+
+        // 辅助：最终果实挪一次位置（仍然远离玩家）
+        function moveFinalFruitOnce() {
+            if (finalFruitMovesRemaining <= 0) return;
+            const minDist = Math.floor(TILE_COUNT * 0.35);
+            let nx, ny;
+            let tries = 0;
+            do {
+                nx = Math.floor(Math.random() * TILE_COUNT);
+                ny = Math.floor(Math.random() * TILE_COUNT);
+                tries++;
+            } while (tries < 200 && (!isFarFromSnake(nx, ny, minDist) || snake.some(part => part.x === nx && part.y === ny)));
+            food.x = nx; food.y = ny;
+            finalFruitMovesRemaining--;
+        }
+
+        function gameOver() {
+            isGameOver = true;
+            clearInterval(gameInterval);
+            if (bgm) bgm.pause();
+            
+            // 播放Start BGM（游戏结束回到等待状态）
+            if (isBgmEnabled && startBGM) startBGM.play().catch(() => {});
+            
+            // 立即播放失败音效 (恢复正常播放)
+            if (gameOverSound) {
+                gameOverSound.currentTime = 0;
+                gameOverSound.play().catch(() => {});
+            }
+            
+            // 立即显示失败界面 (无延迟)
+            drawGameOverScreen();
+        }
+
+        // 通关：吃到最后果实后触发
+        function winGame() {
+            isGameWon = true;
+            clearInterval(gameInterval);
+            if (bgm) bgm.pause();
+            if (isBgmEnabled && startBGM) startBGM.play().catch(() => {});
+            drawWinScreen();
+        }
+
+        function draw() {
+            if (isGameOver) return;
+            
+            // 绘制背景
+            ctx.fillStyle = COLORS.BACKGROUND;
+            ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+            
+            // 150分特效：背景闪烁（通过覆盖半透明层实现）
+            if (score >= 150 && Math.floor(Date.now() / 200) % 2 === 0) {
+                 ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+                 ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+            }
+
+            // 食物
+            if (food.type === 'final') {
+                // 最后果实采用金色简约样式
+                ctx.fillStyle = COLORS.FOOD_GOLD;
+                ctx.strokeStyle = '#b8860b';
+                ctx.lineWidth = 2;
+                ctx.fillRect(food.x*GRID_SIZE+1, food.y*GRID_SIZE+1, GRID_SIZE-2, GRID_SIZE-2);
+                ctx.strokeRect(food.x*GRID_SIZE+1, food.y*GRID_SIZE+1, GRID_SIZE-2, GRID_SIZE-2);
+            } else {
+                if (food.type === 'blue') ctx.fillStyle = COLORS.FOOD_BLUE;
+                else ctx.fillStyle = COLORS.FOOD_NORMAL; // 普通果实统一为红色
+                ctx.fillRect(food.x*GRID_SIZE+1, food.y*GRID_SIZE+1, GRID_SIZE-2, GRID_SIZE-2);
+            }
+            
+            // 蛇
+            ctx.fillStyle = COLORS.SNAKE_BODY;
+            ctx.strokeStyle = COLORS.SNAKE_BORDER;
+            snake.forEach(part => {
+                ctx.fillRect(part.x*GRID_SIZE, part.y*GRID_SIZE, GRID_SIZE, GRID_SIZE);
+                ctx.strokeRect(part.x*GRID_SIZE, part.y*GRID_SIZE, GRID_SIZE, GRID_SIZE);
+            });
+            
+            // 绘制提示消息 (Toast)
+            if (toastMsg) {
+                ctx.save();
+                ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+                ctx.font = "bold 24px Microsoft YaHei";
+                const textWidth = ctx.measureText(toastMsg).width;
+                const padding = 20;
+                // 绘制背景框
+                ctx.fillRect((CANVAS_WIDTH - textWidth)/2 - padding, 100, textWidth + padding*2, 50);
+                // 绘制文字
+                ctx.fillStyle = "#fff";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(toastMsg, CANVAS_WIDTH/2, 125);
+                ctx.restore();
+            }
+
+            // 绘制弹幕
+            drawDanmaku();
+        }
+
+        function drawDanmaku() {
+            if (danmakuList.length === 0) return;
+            ctx.save();
+            danmakuList.forEach(dm => {
+                ctx.font = dm.font;
+                ctx.fillStyle = dm.color;
+                ctx.textAlign = "left";
+                ctx.textBaseline = "top";
+                ctx.fillText(dm.text, dm.x, dm.y);
+            });
+            ctx.restore();
+        }
+
+        function drawGameOverScreen() {
+            ctx.fillStyle = 'rgba(0,0,0,0.5)';
+            ctx.fillRect(0,0,CANVAS_WIDTH,CANVAS_HEIGHT);
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#fff';
+            ctx.font = 'bold 48px Arial';
+            ctx.fillText('游戏结束！', CANVAS_WIDTH/2, CANVAS_HEIGHT/2-30);
+            ctx.font = '24px Arial';
+            ctx.fillText('最终分数：'+score, CANVAS_WIDTH/2, CANVAS_HEIGHT/2+20);
+            ctx.font = '20px Arial';
+            ctx.fillText('按空格键重新开始', CANVAS_WIDTH/2, CANVAS_HEIGHT/2+60);
+        }
+
+        // 通关画面
+        function drawWinScreen() {
+            ctx.fillStyle = 'rgba(0,0,0,0.5)';
+            ctx.fillRect(0,0,CANVAS_WIDTH,CANVAS_HEIGHT);
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#fff';
+            // 第一行：大字鼓励
+            ctx.font = 'bold 54px Microsoft YaHei';
+            ctx.fillText('恭喜通关！', CANVAS_WIDTH/2, CANVAS_HEIGHT/2 - 60);
+            // 第二行：较小一行
+            ctx.font = 'bold 24px Microsoft YaHei';
+            ctx.fillText('你已超越世界101%的人', CANVAS_WIDTH/2, CANVAS_HEIGHT/2 - 20);
+            // 第三行：提示重开
+            ctx.font = '20px Microsoft YaHei';
+            ctx.fillText('按空格键继续新一局（默认普通模式）', CANVAS_WIDTH/2, CANVAS_HEIGHT/2 + 40);
+        }
+
+        function updateScoreDisplay() {
+            scoreElement.innerText = '当前分数：'+score;
+        }
+
+        // ====================== 键盘控制 ======================
+        document.addEventListener('keydown', e => {
+            if ([32,37,38,39,40].includes(e.keyCode)) e.preventDefault();
+            if (e.key.toLowerCase() === 'm') { toggleBGM(); return; }
+            if (isGameOver || isGameWon) {
+                if (e.code === 'Space') {
+                    isCheatMode = false;
+                    currentMode = MODE_CONFIG.normal;
+                    initGame();
+                }
+                return;
+            }
+            if (!isGameStarted) {
+                // 在开始前，第一次用户按键触发开始界面BGM播放（规避浏览器自动播放限制）
+                if (isBgmEnabled && startBGM && startBGM.paused) {
+                    startBGM.play().catch(() => {});
+                }
+                if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) initGame();
+                return;
+            }
+            const LEFT=37, UP=38, RIGHT=39, DOWN=40;
+            switch(e.keyCode) {
+                case LEFT: if (dx!==1) { nextDx=-1; nextDy=0; } break;
+                case UP: if (dy!==1) { nextDx=0; nextDy=-1; } break;
+                case RIGHT: if (dx!==-1) { nextDx=1; nextDy=0; } break;
+                case DOWN: if (dy!==-1) { nextDx=0; nextDy=1; } break;
+            }
+        });
+
+        // ====================== 触控控制（移动端） ======================
+        let touchStartX = null, touchStartY = null;
+        const touchThreshold = 12;
+        canvas.addEventListener('touchstart', e => {
+            if (e.touches && e.touches.length) {
+                const t = e.touches[0];
+                touchStartX = t.clientX;
+                touchStartY = t.clientY;
+            }
+            if (!isGameStarted) {
+                if (isBgmEnabled && startBGM && startBGM.paused) {
+                    startBGM.play().catch(() => {});
+                }
+            }
+            e.preventDefault();
+        }, { passive: false });
+
+        canvas.addEventListener('touchend', e => {
+            if (isGameOver || isGameWon) { e.preventDefault(); return; }
+            if (!e.changedTouches || e.changedTouches.length === 0) { e.preventDefault(); return; }
+            const t = e.changedTouches[0];
+            const dxSwipe = t.clientX - (touchStartX ?? t.clientX);
+            const dySwipe = t.clientY - (touchStartY ?? t.clientY);
+            if (!isGameStarted) {
+                initGame();
+            }
+            if (Math.abs(dxSwipe) < touchThreshold && Math.abs(dySwipe) < touchThreshold) { e.preventDefault(); return; }
+            if (Math.abs(dxSwipe) > Math.abs(dySwipe)) {
+                if (dxSwipe > 0) { if (dx !== -1) { nextDx = 1; nextDy = 0; } }
+                else { if (dx !== 1) { nextDx = -1; nextDy = 0; } }
+            } else {
+                if (dySwipe > 0) { if (dy !== -1) { nextDx = 0; nextDy = 1; } }
+                else { if (dySwipe < 0) { if (dy !== 1) { nextDx = 0; nextDy = -1; } } }
+            }
+            e.preventDefault();
+        }, { passive: false });
+
+        // 初始界面
+        window.onload = () => {
+            initAudio(); // 初始化音频
+            // 尝试播放开始BGM（可能被浏览器拦截）
+            if (startBGM) startBGM.play().catch(() => {});
+
+            // 绘制背景
+            ctx.fillStyle = COLORS.BACKGROUND;
+            ctx.fillRect(0,0,CANVAS_WIDTH,CANVAS_HEIGHT);
+            
+            ctx.textAlign = 'center';
+            
+            // 标题
+            ctx.fillStyle = '#000';
+            ctx.font = 'bold 48px Microsoft YaHei';
+            ctx.fillText('贪吃蛇大挑战', CANVAS_WIDTH/2, CANVAS_HEIGHT/2 - 60);
+            
+            // 图标（简化蛇形）
+            ctx.fillStyle = '#2ecc71';
+            ctx.strokeStyle = '#27ae60';
+            const iconSize = 30;
+            const iconX = CANVAS_WIDTH/2 - iconSize*1.5;
+            const iconY = CANVAS_HEIGHT/2 - 20;
+            // 画三个方块代表蛇
+            for(let i=0; i<3; i++) {
+                ctx.fillRect(iconX + i*iconSize, iconY, iconSize, iconSize);
+                ctx.strokeRect(iconX + i*iconSize, iconY, iconSize, iconSize);
+            }
+            // 蛇眼
+            ctx.fillStyle = '#000';
+            ctx.fillRect(iconX + 2*iconSize + 20, iconY + 5, 5, 5);
+            ctx.fillRect(iconX + 2*iconSize + 20, iconY + 20, 5, 5);
+
+            // 开始提示
+            ctx.fillStyle = '#e67e22'; // 橙色
+            ctx.font = 'bold 32px Microsoft YaHei';
+            ctx.fillText('按任意方向键开始游戏', CANVAS_WIDTH/2, CANVAS_HEIGHT/2 + 60);
+
+            // 绑定UI按钮事件（仅开挂模式按钮）
+            const btnCheat = document.getElementById('btn-cheat');
+            btnCheat.onclick = () => {
+                isCheatMode = true;
+                currentMode = MODE_CONFIG.cheat;
+                initGame();
+            };
+        };
+    </script>
+</body>
+</html>
